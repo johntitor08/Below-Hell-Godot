@@ -14,6 +14,10 @@ const OFFICIAL_SERVER := "malls-correctly.tun.ply.gg:30451"
 const WEB_ADDRESS_URL := "https://raw.githubusercontent.com/johntitor08/Below-Hell-Godot/sunucu/adres.json"
 const DEFAULT_PORT := 7788
 const SALT := "belowhell-v1"
+## Bundan kısa süren maçlar sayılmaz (en az 2 tur: 2×3,4 sn geri sayım + nakavt sonrası bekleme + dövüş).
+const MIN_MATCH_SEC := 15.0
+## Aynı iki hesap arasında bir günde en fazla bu kadar maç istatistiğe yazılır.
+const PAIR_DAILY_CAP := 5
 
 var is_server := false
 var connected := false
@@ -29,6 +33,7 @@ var _sessions := {}
 var _queue: Array = []
 var _matches := {}
 var _next_match := 1
+var _pair_counts := {}
 var _dirty := false
 var _save_t := 0.0
 
@@ -205,8 +210,9 @@ func send_event(ev: Dictionary) -> void:
 	if connected and not match_info.is_empty():
 		_srv_relay_event.rpc_id(1, ev)
 
+## İki oyuncu da kendi gördüğü kazananı bildirir; sunucu yalnızca ikisi uyuşursa sayar.
 func report_result(winner_slot: int) -> void:
-	if connected and not match_info.is_empty() and int(match_info.get("slot", 0)) == 0:
+	if connected and not match_info.is_empty():
 		_srv_result.rpc_id(1, winner_slot)
 
 func leave_match() -> void:
@@ -411,7 +417,7 @@ func _try_pair() -> void:
 		var seed_v := randi()
 		var names := [str(_db.users[_sessions[a].user].name), str(_db.users[_sessions[b].user].name)]
 		var forms := [str(_sessions[a].form), str(_sessions[b].form)]
-		_matches[mid] = {"peers": [a, b], "names": names, "done": false}
+		_matches[mid] = {"peers": [a, b], "names": names, "done": false, "reports": {}, "started": Time.get_ticks_msec()}
 		_sessions[a]["match"] = mid
 		_sessions[b]["match"] = mid
 		for slot in 2:
@@ -466,14 +472,35 @@ func _srv_result(winner_slot: int) -> void:
 	if not is_server:
 		return
 	var id := multiplayer.get_remote_sender_id()
-	if not _is_host(id):
+	var s = _sessions.get(id)
+	if s == null or not s.has("match"):
 		return
-	var mid: int = _sessions[id].match
-	var m: Dictionary = _matches[mid]
-	if m.done:
+	var mid: int = s.match
+	var m = _matches.get(mid)
+	if m == null or m.done:
+		return
+	var reporter: int = m.peers.find(id)
+	if reporter < 0 or m.reports.has(reporter):
+		return
+	m.reports[reporter] = clampi(winner_slot, 0, 1)
+	if m.reports.size() < 2:
 		return
 	m.done = true
-	winner_slot = clampi(winner_slot, 0, 1)
+	var label: String = "maç %d (%s vs %s)" % [mid, m.names[0], m.names[1]]
+	if m.reports[0] != m.reports[1]:
+		print("[sunucu] %s: sonuçlar uyuşmuyor, sayılmadı" % label)
+		_end_match(mid, false)
+		return
+	var secs: float = (Time.get_ticks_msec() - int(m.started)) / 1000.0
+	if secs < MIN_MATCH_SEC:
+		print("[sunucu] %s: %.1f sn sürdü, sayılmadı" % [label, secs])
+		_end_match(mid, false)
+		return
+	if not _pair_allowed(m.peers):
+		print("[sunucu] %s: aynı ikilinin günlük sınırı doldu, sayılmadı" % label)
+		_end_match(mid, false)
+		return
+	winner_slot = m.reports[0]
 	for slot in 2:
 		var pid: int = m.peers[slot]
 		if not _sessions.has(pid):
@@ -487,6 +514,25 @@ func _srv_result(winner_slot: int) -> void:
 		_cl_stats.rpc_id(pid, _user_stats(key))
 	_mark_dirty()
 	_end_match(mid, false)
+
+## Aynı iki hesabın bugün sayılan maç hakkı varsa sayacı artırıp true döner.
+func _pair_allowed(peers: Array) -> bool:
+	var users := []
+	for pid in peers:
+		if not _sessions.has(pid):
+			return false
+		users.append(str(_sessions[pid].user))
+	users.sort()
+	var today: String = Time.get_date_string_from_system()
+	for k in _pair_counts.keys():
+		if not k.begins_with(today):
+			_pair_counts.erase(k)
+	var key: String = "%s|%s|%s" % [today, users[0], users[1]]
+	var n := int(_pair_counts.get(key, 0))
+	if n >= PAIR_DAILY_CAP:
+		return false
+	_pair_counts[key] = n + 1
+	return true
 
 @rpc("any_peer", "call_remote", "reliable")
 func _srv_leave() -> void:
