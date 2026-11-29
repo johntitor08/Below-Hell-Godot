@@ -248,6 +248,10 @@ func _on_remote_event(ev: Dictionary) -> void:
 			Fx.shake(14.0, 0.5)
 			Audio.play("explosion", -2.0)
 			hud.ko(w, wins)
+			# Son nakavtta hemen bildir: host "win" olayını ~2 sn sonra gönderir ve
+			# o sırada maçtan çıkarsa bu rapor sunucuya geç kalmasın.
+			if w >= 0 and w < wins.size() and int(wins[w]) >= WINS_NEEDED:
+				Net.report_result(w)
 		"win":
 			match_over = true
 			hud.show_winner(int(ev.get("w", 0)))
