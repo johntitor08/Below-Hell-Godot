@@ -294,6 +294,12 @@ func _load_db() -> void:
 		var v = JSON.parse_string(FileAccess.get_file_as_string(_db_path))
 		if v is Dictionary:
 			_db = v
+		else:
+			# Okunamayan kaydın üstüne boş veritabanı yazılmasın: önce kenara al.
+			var stamp := Time.get_datetime_string_from_system().replace(":", "-")
+			var bad := ProjectSettings.globalize_path(_db_path.get_basename() + ".bozuk-" + stamp + ".json")
+			DirAccess.copy_absolute(ProjectSettings.globalize_path(_db_path), bad)
+			printerr("[sunucu] UYARI: %s okunamadı, yedeği: %s" % [_db_path, bad])
 	if not _db.has("users"):
 		_db["users"] = {}
 	if not _db.has("times"):
@@ -347,6 +353,7 @@ func _srv_register(user: String, h: String) -> void:
 	var salt := str(randi()) + str(Time.get_ticks_usec())
 	_db.users[key] = {"name": user, "salt": salt, "hash": _stored_hash(salt, h), "wins": 0, "losses": 0, "created": Time.get_datetime_string_from_system()}
 	_mark_dirty()
+	_drop_session(id)
 	_sessions[id] = {"user": key}
 	print("[sunucu] yeni hesap: ", user)
 	_cl_auth.rpc_id(id, true, "", user, _user_stats(key))
@@ -361,11 +368,13 @@ func _srv_login(user: String, h: String) -> void:
 	if rec == null or _stored_hash(str(rec.salt), h) != str(rec.hash):
 		_cl_auth.rpc_id(id, false, "bad", "", {})
 		return
+	var old := []
 	for sid in _sessions:
 		if _sessions[sid].get("user") == key and sid != id:
-			_kick_from_queue(sid)
-			_sessions.erase(sid)
-			break
+			old.append(sid)
+	for sid in old:
+		_drop_session(sid)
+	_drop_session(id)
 	_sessions[id] = {"user": key}
 	_cl_auth.rpc_id(id, true, "", str(rec.name), _user_stats(key))
 
@@ -526,7 +535,8 @@ func _srv_time(level: int, t: float) -> void:
 	if not is_server:
 		return
 	var id := multiplayer.get_remote_sender_id()
-	if not _sessions.has(id) or t < 5.0 or level < 0 or level > 20:
+	# NaN/INF JSON'a geçersiz yazılır ve kayıt dosyasını bozar; makul aralık dışını da reddet.
+	if not _sessions.has(id) or not is_finite(t) or t < 5.0 or t > 86400.0 or level < 0 or level > 20:
 		return
 	var key: String = _sessions[id].user
 	var lv := str(level)
@@ -538,6 +548,10 @@ func _srv_time(level: int, t: float) -> void:
 		_mark_dirty()
 
 func _on_peer_left(id: int) -> void:
+	_drop_session(id)
+
+# Oturumu kapatır: kuyruktan çıkarır, maçtaysa maçı bitirip rakibe haber verir.
+func _drop_session(id: int) -> void:
 	_kick_from_queue(id)
 	var s = _sessions.get(id)
 	if s != null and s.has("match"):
